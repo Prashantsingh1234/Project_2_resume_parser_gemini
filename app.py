@@ -1,10 +1,12 @@
 import os
+import re
 import json
 import tempfile
 import streamlit as st
 from dotenv import load_dotenv
 
 from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_community.llms import CTransformers
 from langchain_community.document_loaders import PyPDFLoader, Docx2txtLoader, TextLoader
 from langchain_core.prompts import PromptTemplate
 
@@ -14,50 +16,18 @@ from langchain_core.prompts import PromptTemplate
 # ---------------------------
 load_dotenv(dotenv_path=".env")
 
-API_KEY = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
-
-# Debug (remove later)
-print("API KEY FOUND:", "YES" if API_KEY else "NO")
-print("WORKING DIR:", os.getcwd())
-
-
-# ---------------------------
-# STREAMLIT FAIL SAFE
-# ---------------------------
-if not API_KEY:
-    st.error("""
-    ❌ API KEY NOT FOUND
-    
-    Fix Steps:
-    1️⃣ Create .env file in same folder as app.py
-    2️⃣ Add: GOOGLE_API_KEY=your_key
-    3️⃣ Restart Streamlit
-    """)
-    st.stop()
-
-
-# ---------------------------
-# INIT LLM (LATEST PARAM)
-# ---------------------------
-try:
-    llm = ChatGoogleGenerativeAI(
-        model="gemini-2.0-flash",
-        api_key=API_KEY,
-        temperature=0.2
-    )
-except Exception as e:
-    st.error(f"LLM Init Failed: {str(e)}")
-    st.stop()
+GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")
+LLAMA_MODEL_PATH = os.getenv("LLAMA_MODEL_PATH", r"D:\gen ai project\langchain projects\project_1_blog_generator\models\llama-2-7b-chat.ggmlv3.q8_0.bin")
 
 
 # ---------------------------
 # PROMPT TEMPLATE
 # ---------------------------
-PROMPT_TEMPLATE = """
-You are an expert resume parser.
+PROMPT_TEMPLATE = """You are an expert resume parser.
 
-Extract data and return ONLY valid JSON:
+Extract data from the resume below and return ONLY a valid JSON object with no additional text.
 
+Output format:
 {{
   "Name": "...",
   "Email": "...",
@@ -72,17 +42,82 @@ Extract data and return ONLY valid JSON:
 }}
 
 Rules:
-- If missing → "No idea"
-- Only JSON output
+- Return ONLY the JSON object, no explanations
+- If a field is not found, use "Not found"
+- Skills, Education, Experience, Projects, Certifications, Languages should be arrays
 
 Resume:
 {text}
-"""
+
+JSON Output:"""
 
 prompt = PromptTemplate(
     template=PROMPT_TEMPLATE,
     input_variables=["text"]
 )
+
+
+# ---------------------------
+# JSON EXTRACTION HELPER
+# ---------------------------
+def extract_json_from_response(text):
+    """Extract JSON from model response that may contain extra text"""
+    
+    # Try to find JSON in code blocks first
+    code_block_match = re.search(r'```(?:json)?\s*(\{.*?\})\s*```', text, re.DOTALL)
+    if code_block_match:
+        return code_block_match.group(1)
+    
+    # Try to find JSON object directly
+    json_match = re.search(r'\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}', text, re.DOTALL)
+    if json_match:
+        return json_match.group(0)
+    
+    # Return original text if no JSON found
+    return text
+
+
+# ---------------------------
+# LLM INITIALIZATION
+# ---------------------------
+@st.cache_resource
+def get_gemini_llm():
+    """Initialize Google Gemini LLM"""
+    if not GOOGLE_API_KEY:
+        return None
+    
+    try:
+        llm = ChatGoogleGenerativeAI(
+            model="gemini-2.0-flash",
+            api_key=GOOGLE_API_KEY,
+            temperature=0.1
+        )
+        return llm
+    except Exception as e:
+        st.error(f"Gemini Init Failed: {str(e)}")
+        return None
+
+
+@st.cache_resource
+def get_llama_llm():
+    """Initialize Local LLaMA LLM using CTransformers"""
+    if not os.path.exists(LLAMA_MODEL_PATH):
+        return None
+    
+    try:
+        llm = CTransformers(
+            model=LLAMA_MODEL_PATH,
+            model_type="llama",
+            config={
+                "temperature": 0.1,
+                "max_new_tokens": 2000,
+                "context_length": 4096
+            }
+        )
+        return llm
+    except Exception as e:
+        st.error(f"LLaMA Init Failed: {str(e)}")
+        return None
 
 
 # ---------------------------
@@ -106,9 +141,7 @@ def load_resume_docs(uploaded_file):
             return None
 
         docs = loader.load()
-
         os.remove(temp_path)
-
         return docs
 
     except Exception as e:
@@ -127,8 +160,32 @@ def main():
         layout="centered"
     )
 
-    st.title("📄 AI Resume Parser (Gemini + LangChain)")
+    st.title("📄 AI Resume Parser")
 
+    # ---------------------------
+    # SIDEBAR: MODEL SELECTION
+    # ---------------------------
+    st.sidebar.header("⚙️ Settings")
+    
+    model_choice = st.sidebar.radio(
+        "Select AI Model:",
+        options=["🌐 Gemini 2.0 Flash (API)", "🦙 LLaMA 2 7B (Local)"],
+        index=0
+    )
+
+    # Show model info
+    if "Gemini" in model_choice:
+        st.sidebar.info("☁️ Uses Google API (requires internet)")
+        if not GOOGLE_API_KEY:
+            st.sidebar.error("❌ GOOGLE_API_KEY not set in .env")
+    else:
+        st.sidebar.info("💻 Runs locally (no internet needed)")
+        if not os.path.exists(LLAMA_MODEL_PATH):
+            st.sidebar.error(f"❌ Model not found")
+
+    # ---------------------------
+    # MAIN CONTENT
+    # ---------------------------
     uploaded_file = st.file_uploader(
         "Upload Resume",
         type=["pdf", "docx", "txt"]
@@ -144,27 +201,55 @@ def main():
 
         full_text = "\n\n".join([d.page_content for d in docs])
 
-        st.subheader("Resume Preview")
+        st.subheader("📋 Resume Preview")
         st.text_area("Text", full_text[:4000], height=200)
 
-        if st.button("Extract Data"):
+        if st.button("🚀 Extract Data"):
+
+            # Initialize selected LLM
+            with st.spinner(f"Loading model..."):
+                if "Gemini" in model_choice:
+                    llm = get_gemini_llm()
+                    if not llm:
+                        st.error("❌ Gemini API key not configured")
+                        return
+                else:
+                    llm = get_llama_llm()
+                    if not llm:
+                        st.error("❌ LLaMA model not found")
+                        return
 
             try:
-                formatted_prompt = prompt.format(text=full_text)
+                with st.spinner("Extracting data..."):
+                    formatted_prompt = prompt.format(text=full_text)
 
-                response = llm.invoke(formatted_prompt)
+                    if "Gemini" in model_choice:
+                        response = llm.invoke(formatted_prompt)
+                        result_text = response.content
+                    else:
+                        result_text = llm.invoke(formatted_prompt)
 
-                parsed = json.loads(response.content)
+                    # Extract JSON from response
+                    json_text = extract_json_from_response(result_text)
+                    
+                    # Parse JSON
+                    parsed = json.loads(json_text)
 
-                st.success("Extraction Complete")
-                st.json(parsed)
+                    st.success("✅ Extraction Complete")
+                    st.json(parsed)
 
             except json.JSONDecodeError:
-                st.warning("Model returned non-JSON")
-                st.write(response.content)
+                st.warning("⚠️ Model returned non-JSON. Raw output:")
+                st.code(result_text)
+                
+                # Try to show extracted portion
+                extracted = extract_json_from_response(result_text)
+                if extracted != result_text:
+                    st.info("Attempted JSON extraction:")
+                    st.code(extracted)
 
             except Exception as e:
-                st.error(f"LLM Error: {str(e)}")
+                st.error(f"❌ LLM Error: {str(e)}")
 
 
 # ---------------------------
